@@ -33,11 +33,17 @@ The platform aims to simplify the process of finding and booking trusted technic
 
 ## AI Integration
 
-The project uses a separate Python/FastAPI service to provide AI-powered functionality, including:
+Sahelnaha integrates with a separate AI microservice built using Python and FastAPI.
 
-- Product matching using image recognition.
-- Identity verification.
-- AI-assisted chatbot functionality.
+The AI service provides:
+
+- **Product Matching:** Image-based product matching using computer vision.
+- **Identity Verification:** AI-powered identity image verification.
+- **AI Chatbot:** AI-assisted chatbot functionality.
+
+**AI Service Repository:** [Sahelnaha-AI-Models-Apis](https://github.com/KareemHossamNabil/Sahelnaha-AI-Models-Apis)
+
+**Technologies:** Python, FastAPI, TensorFlow, MobileNet, EfficientNetB0.
 
 ## My Contribution
 
