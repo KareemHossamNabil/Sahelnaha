@@ -14,10 +14,10 @@ use App\Mail\OtpMail;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\ValidationException;
 use SimpleSoftwareIO\QrCode\Facades\QrCode;
-// use SimpleSoftwareIO\QrCode\Facades\QrCode;
 use Illuminate\Support\Facades\Storage;
 use SimpleQRCode;
 use Illuminate\Support\Facades\Log;
+use Laravel\Sanctum\PersonalAccessToken;
 
 class TechnicianAuthController extends Controller
 {
@@ -89,7 +89,7 @@ class TechnicianAuthController extends Controller
         $technician->register_otp = null;
 
         //  توليد QR Code
-        $qrData = route('scan.qr', ['id' => $technician->id]); // أو استخدم API URL
+        $qrData = route('scan.qr', ['technicianId' => $technician->id]); // أو استخدم API URL
         $qrImage = QrCode::format('svg')->size(300)->generate($qrData);
         $qrPath = 'qrcodes/tech_' . $technician->id . '.svg';
         Storage::disk('public')->put($qrPath, $qrImage);
@@ -337,7 +337,7 @@ class TechnicianAuthController extends Controller
         }
 
         // استخدم مسار scan-qr المحمي
-        $qrData = route('scan-qr', ['technicianId' => $technician->id]);
+        $qrData = route('scan.qr', ['technicianId' => $technician->id]);
 
         $qrCode = QrCode::size(300)->generate($qrData);
 
@@ -464,5 +464,28 @@ class TechnicianAuthController extends Controller
         } catch (\Exception $e) {
             Log::error('Image deletion failed: ' . $e->getMessage());
         }
+    }
+    public function logout(Request $request)
+    {
+        /** @var \App\Models\Technician $technician */
+        $technician = $request->user();
+
+        if (!$technician || !$technician instanceof Technician) {
+            return response()->json([
+                'success' => false,
+                'message' => 'غير مصرح. يجب تسجيل الدخول كفني.'
+            ], 401);
+        }
+
+        /** @var PersonalAccessToken|null $token */
+        $token = $technician->currentAccessToken();
+        if ($token) {
+            $token->delete();
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => 'تم تسجيل الخروج بنجاح.'
+        ]);
     }
 }

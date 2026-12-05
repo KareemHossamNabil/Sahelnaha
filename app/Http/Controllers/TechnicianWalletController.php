@@ -1,234 +1,166 @@
+
 <?php
 
 namespace App\Http\Controllers;
 
+use App\Models\Technician;
 use App\Services\TechnicianWalletService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
-use Illuminate\Support\Facades\Log;
+use Throwable;
 
 class TechnicianWalletController extends Controller
 {
-    protected $walletService;
+    protected TechnicianWalletService $walletService;
 
     public function __construct(TechnicianWalletService $walletService)
     {
         $this->walletService = $walletService;
     }
 
-    public function createWallet(Request $request)
+    /**
+     * Return the authenticated technician.
+     * Wallet operations must never accept another technician's ID
+     * from the request.
+     */
+    private function authenticatedTechnician(Request $request): ?Technician
     {
-        Log::info('createWallet called', $request->all());
+        $technician = $request->user();
 
-        $validator = Validator::make($request->all(), [
-            'technician_id' => 'required|integer|exists:users,id'
-        ]);
-
-        if ($validator->fails()) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Validation error',
-                'errors' => $validator->errors()
-            ], 422);
+        if (!$technician instanceof Technician) {
+            return null;
         }
 
-        $wallet = $this->walletService->getWallet($request->technician_id);
-
-        Log::info('createWallet result', ['wallet' => $wallet]);
-
-        return response()->json([
-            'success' => true,
-            'wallet' => $wallet
-        ]);
-    }
-
-    public function deposit(Request $request)
-    {
-        Log::info('deposit called', $request->all());
-
-        $validator = Validator::make($request->all(), [
-            'technician_id' => 'required|integer|exists:users,id',
-            'amount' => 'required|numeric|min:0.01',
-            'description' => 'required|string'
-        ]);
-
-        if ($validator->fails()) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Validation error',
-                'errors' => $validator->errors()
-            ], 422);
-        }
-
-        $transaction = $this->walletService->deposit(
-            $request->technician_id,
-            $request->amount,
-            $request->description,
-            $request->only(['reference', 'metadata'])
-        );
-
-        $balance = $this->walletService->getBalance($request->technician_id);
-
-        Log::info('deposit result', ['transaction' => $transaction, 'balance' => $balance]);
-
-
-
-        return response()->json([
-            'success' => true,
-            'transaction' => $transaction,
-            'balance' => $balance
-        ]);
+        return $technician;
     }
 
     public function requestWithdrawal(Request $request)
     {
-        Log::info('requestWithdrawal called', $request->all());
+        $technician = $this->authenticatedTechnician($request);
 
-        // التحقق من صحة المدخلات
+        if (!$technician) {
+            return response()->json([
+                'success' => false,
+                'message' => 'يجب تسجيل الدخول بحساب فني.',
+            ], 403);
+        }
+
         $validator = Validator::make($request->all(), [
-            'technician_id' => 'required|integer|exists:users,id',
             'amount' => 'required|numeric|min:0.01',
             'method' => 'required|in:vodafone_cash,card',
-            'payment_details' => 'required|array'
+            'payment_details' => 'required|array',
         ]);
 
         if ($validator->fails()) {
             return response()->json([
                 'success' => false,
                 'message' => 'Validation error',
-                'errors' => $validator->errors()
+                'errors' => $validator->errors(),
             ], 422);
         }
 
         try {
-            // استدعاء دالة processWithdrawal
             $result = $this->walletService->processWithdrawal(
-                $request->technician_id,
-                $request->amount,
-                $request->method,
-                $request->payment_details
+                $technician->id,
+                $request->input('amount'),
+                $request->input('method'),
+                $request->input('payment_details')
             );
 
-            Log::info('requestWithdrawal result', ['result' => $result]);
-
+            $payment = $result['payment'];
 
             return response()->json([
                 'success' => true,
-                'message' => 'Withdrawal request created. Use complete endpoint to finalize.',
+                'message' => 'Withdrawal request created successfully.',
                 'transaction' => [
-                    'id' => $result['payment']->id,
-                    'amount' => $result['payment']->amount,
-                    'type' => $result['payment']->type,
-                    'status' => $result['payment']->status,
-                    'reference' => $result['payment']->reference,
-                    'description' => $result['payment']->description,
-                    'metadata' => $result['payment']->metadata,
+                    'id' => $payment->id,
+                    'amount' => $payment->amount,
+                    'type' => $payment->type,
+                    'status' => $payment->status,
+                    'reference' => $payment->reference,
+                    'description' => $payment->description,
+                    'metadata' => $payment->metadata,
                 ],
-                'payment_reference' => $result['payment_reference']
-            ]);
-        } catch (\Exception $e) {
-            Log::error('Error processing withdrawal', ['error' => $e->getMessage()]);
+                'payment_reference' => $result['payment_reference'],
+            ], 201);
+        } catch (Throwable $e) {
+            report($e);
+
             return response()->json([
                 'success' => false,
-                'message' => $e->getMessage()
-            ], 500);
-        }
-    }
-
-
-    public function completeWithdrawal(Request $request)
-    {
-        Log::info('completeWithdrawal called', $request->all());
-
-        $validator = Validator::make($request->all(), [
-            'reference' => 'required|string',
-            'success' => 'required|boolean'
-        ]);
-
-        if ($validator->fails()) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Validation error',
-                'errors' => $validator->errors()
+                'message' => 'Unable to create withdrawal request.',
             ], 422);
-        }
-
-        try {
-            $payment = $this->walletService->completeWithdrawal($request->reference, $request->success);
-
-            Log::info('completeWithdrawal result', ['payment' => $payment]);
-
-            return response()->json([
-                'success' => true,
-                'payment' => $payment
-            ]);
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'message' => $e->getMessage()
-            ], 400);
         }
     }
 
     public function getBalance(Request $request)
     {
-        Log::info('getBalance called', $request->all());
+        $technician = $this->authenticatedTechnician($request);
 
-        $validator = Validator::make($request->all(), [
-            'technician_id' => 'required|integer|exists:users,id'
-        ]);
-
-        if ($validator->fails()) {
+        if (!$technician) {
             return response()->json([
                 'success' => false,
-                'message' => 'Validation error',
-                'errors' => $validator->errors()
-            ], 422);
+                'message' => 'يجب تسجيل الدخول بحساب فني.',
+            ], 403);
         }
 
         try {
-            $balance = $this->walletService->getBalance($request->technician_id);
+            $balance = $this->walletService->getBalance($technician->id);
 
             return response()->json([
                 'success' => true,
-                'balance' => $balance
+                'balance' => $balance,
             ]);
-        } catch (\Exception $e) {
+        } catch (Throwable $e) {
+            report($e);
+
             return response()->json([
                 'success' => false,
-                'message' => $e->getMessage()
-            ], 400);
+                'message' => 'Unable to retrieve wallet balance.',
+            ], 404);
         }
     }
 
     public function getTransactions(Request $request)
     {
-        Log::info('getTransactions called', $request->all());
+        $technician = $this->authenticatedTechnician($request);
+
+        if (!$technician) {
+            return response()->json([
+                'success' => false,
+                'message' => 'يجب تسجيل الدخول بحساب فني.',
+            ], 403);
+        }
 
         $validator = Validator::make($request->all(), [
-            'technician_id' => 'required|integer|exists:users,id'
+            'limit' => 'sometimes|integer|min:1|max:100',
         ]);
 
         if ($validator->fails()) {
             return response()->json([
                 'success' => false,
                 'message' => 'Validation error',
-                'errors' => $validator->errors()
+                'errors' => $validator->errors(),
             ], 422);
         }
 
         try {
-            $transactions = $this->walletService->getTransactions($request->technician_id);
+            $transactions = $this->walletService->getTransactions(
+                $technician->id,
+                $request->input('limit', 10)
+            );
 
             return response()->json([
                 'success' => true,
-                'transactions' => $transactions
+                'transactions' => $transactions,
             ]);
-        } catch (\Exception $e) {
+        } catch (Throwable $e) {
+            report($e);
+
             return response()->json([
                 'success' => false,
-                'message' => $e->getMessage()
-            ], 400);
+                'message' => 'Unable to retrieve wallet transactions.',
+            ], 404);
         }
     }
 }

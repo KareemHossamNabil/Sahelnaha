@@ -70,7 +70,7 @@
         <nav class="container mx-auto px-4">
             <div class="flex items-center justify-between">
                 <div class="flex items-center gap-4" style="text-align: right; direction:rtl">
-                    <img src="{{ asset('storage/Logo/Logo.png') }}" alt="Logo"
+                    <img src="{{ asset('storage/logo/Logo.png') }}" alt="Logo"
                         class="h-12 smooth-hover hover:scale-105">
                     <span class="english-font text-white text-xl font-bold hidden md:block">
                         Sahelnaha Mobile Application

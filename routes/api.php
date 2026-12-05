@@ -1,6 +1,7 @@
+
 <?php
 
-use App\Http\Controllers\Apicontrollers\AuthController;
+use App\Http\Controllers\ApiControllers\AuthController;
 use App\Http\Controllers\BookingController;
 use App\Http\Controllers\SocialiteController;
 use Illuminate\Http\Request;
@@ -29,7 +30,7 @@ use App\Http\Controllers\TechnicianWalletController;
 
 /*
 |--------------------------------------------------------------------------
-| Public Routes (No Authentication Required)
+| Public Routes
 |--------------------------------------------------------------------------
 */
 
@@ -47,10 +48,6 @@ Route::post('/resend-reset-otp', [AuthController::class, 'resendResetOtp']);
 Route::post('/reviews', [UsersReviewController::class, 'store']);
 Route::get('/reviews', [UsersReviewController::class, 'index']);
 
-
-Route::post('/reviews', [UsersReviewController::class, 'store']); // API لحفظ الريفيو
-Route::get('/reviews', [UsersReviewController::class, 'index']); // API 
-
 // Support
 Route::post('/support', [SupportController::class, 'sendSupportRequest']);
 
@@ -65,22 +62,6 @@ Route::get('/tashtiba', [TashtibaController::class, 'index']);
 Route::get('/offers', [OfferController::class, 'index']);
 Route::get('/offers/{id}', [OfferController::class, 'show']);
 
-
-// Route::get('auth/google/redirect', [SocialiteController::class, 'redirectToGoogle']);
-// Route::get('auth/google/callback', [SocialiteController::class, 'handleGoogleCallback']);
-// Route::get('auth/facebook', [SocialiteController::class, 'redirectToFacebook']);
-// Route::get('auth/facebook/callback', [SocialiteController::class, 'handleFacebookCallback']);
-// Route::get('auth/{provider}/redirect', [SocialAuthController::class, 'redirectToProvider']);
-// Route::get('auth/{provider}/callback', [SocialAuthController::class, 'handleProviderCallback']);
-
-// أضف middleware الويب للسوشيال فقط
-// Route::middleware('web')->group(function () {
-//     Route::get('/auth/google/redirect', [SocialiteController::class, 'redirectToGoogle']);
-//     Route::get('/auth/google/callback', [SocialiteController::class, 'handleGoogleCallback']);
-
-//     Route::get('/auth/facebook/redirect', [SocialiteController::class, 'redirectToFacebook']);
-//     Route::get('/auth/facebook/callback', [SocialiteController::class, 'handleFacebookCallback']);
-// });
 // Social Authentication
 Route::get('auth/{provider}/redirect', [SocialAuthController::class, 'redirectToProvider']);
 Route::get('auth/{provider}/callback', [SocialAuthController::class, 'handleProviderCallback']);
@@ -90,15 +71,15 @@ Route::get('/products', [ProductController::class, 'index']);
 Route::get('/products/{id}', [ProductController::class, 'show']);
 Route::get('/products/category/{category}', [ProductController::class, 'filterByCategory']);
 
-// Service Requests
+// Public Service Requests
 Route::get('service-requests', [ServiceRequestController::class, 'index']);
-// Route::get('service-request/{id}', [ServiceRequestController::class, 'getServiceRequestById']);
 
 /*
 |--------------------------------------------------------------------------
 | Technician Authentication Routes
 |--------------------------------------------------------------------------
 */
+
 Route::prefix('technician')->group(function () {
     Route::post('signup', [TechnicianAuthController::class, 'signup']);
     Route::post('verify-otp', [TechnicianAuthController::class, 'verifyOtp']);
@@ -115,10 +96,12 @@ Route::prefix('technician')->group(function () {
 
 /*
 |--------------------------------------------------------------------------
-| Protected Routes (Authentication Required)
+| Protected Routes
 |--------------------------------------------------------------------------
 */
+
 Route::middleware('auth:sanctum')->group(function () {
+
     // Product Reviews
     Route::post('/products/{id}/reviews', [ProductReviewController::class, 'store']);
 
@@ -167,80 +150,86 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/{offer}/complete', [UserOfferController::class, 'confirmCompletion']);
     });
 
-    // Rating Routes
+    // Rating
     Route::post('/Service-Rating', [RatingController::class, 'store']);
+
+    // Profiles
+    Route::post('/technician/profile', [TechnicianAuthController::class, 'updateProfile']);
+    Route::post('/user/profile', [AuthController::class, 'updateProfile']);
+
+    // Logout
+    Route::post('/logout', [AuthController::class, 'logout']);
+    Route::post('/technician/logout', [TechnicianAuthController::class, 'logout']);
+
+    // Paymob payment creation and status
+    Route::post('/paymob/payment', [PaymentController::class, 'createPaymobPayment'])
+        ->name('paymob.payment');
+
+    Route::get('/paymob/status', [PaymentController::class, 'checkPaymentStatus']);
+
+    // Technician wallet test endpoints
+
+    Route::prefix('test/technician-wallet')
+        ->middleware('auth:sanctum')
+        ->group(function () {
+            Route::post('withdraw/request', [
+                TechnicianWalletController::class,
+                'requestWithdrawal'
+            ]);
+
+            Route::get('balance', [
+                TechnicianWalletController::class,
+                'getBalance'
+            ]);
+
+            Route::get('transactions', [
+                TechnicianWalletController::class,
+                'getTransactions'
+            ]);
+        });
 });
 
+/*
+|--------------------------------------------------------------------------
+| Paymob Callback
+|--------------------------------------------------------------------------
+|
+| This route must remain public because Paymob calls it directly.
+| The controller must verify the HMAC signature before processing it.
+|
+*/
 
-Route::prefix('technician')->group(function () {
-    Route::post('signup', [TechnicianAuthController::class, 'signup']);
-    Route::post('verify-otp', [TechnicianAuthController::class, 'verifyOtp']);
-    Route::post('signin', [TechnicianAuthController::class, 'signin']);
+Route::post('/paymob/callback', [PaymentController::class, 'handlePaymobCallback'])
+    ->name('paymob.callback');
 
-    Route::post('forgot-password', [TechnicianAuthController::class, 'forgotPassword']);
-    Route::post('reset-otp', [TechnicianAuthController::class, 'resetOtp']);
-    Route::post('reset-password', [TechnicianAuthController::class, 'resetPassword']);
-
-    Route::post('resend-verify-otp', [TechnicianAuthController::class, 'resendVerifyOtp']);
-    Route::post('resend-reset-otp', [TechnicianAuthController::class, 'resendResetOtp']);
-    Route::post('experience', [TechnicianAuthController::class, 'updateExperience']);
-    Route::post('work-images', [TechnicianAuthController::class, 'uploadWorkImages']);
-
-
-    // Route to start identity verification process
-    Route::post('identity/verify', [TechnicianAuthController::class, 'verifyIdentity']);
-});
-
-Route::middleware('auth:sanctum')->group(function () {
-    // Route to send a support request
-    Route::post('technician/support', [TechnicianSupportController::class, 'sendSupportRequest']);
-});
-
-Route::middleware('auth:sanctum')->group(function () {
-    // Route to get motivation events (day or week)
-    Route::get('technician/motivations', [TechnicianMotivationController::class, 'getMotivationEvents']);
-
-    // Route to participate in a motivation event
-    Route::post('technician/motivations/{eventId}/participate', [TechnicianMotivationController::class, 'participateInEvent']);
-});
+/*
+|--------------------------------------------------------------------------
+| Attendance
+|--------------------------------------------------------------------------
+*/
 
 Route::middleware('auth:sanctum')->group(function () {
     Route::get('/attendances/{technician_id}', [AttendanceController::class, 'index']);
+
+    Route::post('/scan-qr/{technicianId}', [AttendanceController::class, 'scanQr'])
+        ->name('scan.qr');
+
+    Route::get('/technician/qr/{id}', [TechnicianAuthController::class, 'showQr']);
 });
 
-Route::middleware('auth:sanctum')->post('/scan-qr/{technicianId}', [AttendanceController::class, 'scanQr'])->name('scan-qr');
-
-Route::get('/technician/qr/{id}', [TechnicianAuthController::class, 'showQr'])->middleware('auth:sanctum');
-
-
-Route::post('/verify-id', [TechnicianAuthController::class, 'verifyIdentity']);
-
-
-
-// Products
-Route::get('/products', [ProductController::class, 'index']);
-Route::get('/products/{id}', [ProductController::class, 'show']);
-Route::get('/products/category/{category}', [ProductController::class, 'filterByCategory']);
-
+/*
+|--------------------------------------------------------------------------
+| Technician Support and Motivation
+|--------------------------------------------------------------------------
+*/
 
 Route::middleware('auth:sanctum')->group(function () {
-    Route::post('/technician/profile', [TechnicianAuthController::class, 'updateProfile']);
-});
+    Route::post('technician/support', [TechnicianSupportController::class, 'sendSupportRequest']);
 
-Route::middleware('auth:sanctum')->group(function () {
-    Route::post('/user/profile', [AuthController::class, 'updateProfile']);
-});
+    Route::get('technician/motivations', [TechnicianMotivationController::class, 'getMotivationEvents']);
 
-
-Route::post('/paymob/payment', [PaymentController::class, 'createPaymobPayment'])->name('paymob.payment');
-Route::post('/paymob/callback', [PaymentController::class, 'handlePaymobCallback'])->name('paymob.callback');
-Route::get('/paymob/status', [PaymentController::class, 'checkPaymentStatus']);
-
-Route::prefix('test/technician-wallet')->group(function (): void {
-    Route::post('create', [TechnicianWalletController::class, 'createWallet']);
-    Route::post('deposit', [TechnicianWalletController::class, 'deposit']);
-    Route::post('withdraw/request', [TechnicianWalletController::class, 'requestWithdrawal']);
-    Route::post('withdraw/complete', [TechnicianWalletController::class, 'completeWithdrawal']);
-    Route::get('balance', [TechnicianWalletController::class, 'getBalance']);
-    Route::get('transactions', [TechnicianWalletController::class, 'getTransactions']);
+    Route::post(
+        'technician/motivations/{eventId}/participate',
+        [TechnicianMotivationController::class, 'participateInEvent']
+    );
 });

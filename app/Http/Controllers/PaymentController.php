@@ -2,459 +2,412 @@
 
 namespace App\Http\Controllers;
 
-use Illuminate\Http\Request;
-use Illuminate\Support\Facades\RateLimiter; //Rate Limiting
-use Symfony\Component\HttpKernel\Exception\TooManyRequestsHttpException;  //Rate Limiting
-use Illuminate\Support\Facades\Validator;
-use App\Models\Payment;
-use GuzzleHttp\Client;
-use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\DB;
-use GuzzleHttp\Exception\RequestException;
-use App\Services\PaymobService;
-use App\Services\TechnicianWalletService;
 use App\Models\Order;
-use App\Models\User;
-use Illuminate\Http\JsonResponse;
 use App\Models\OrderItem;
-use Illuminate\Support\Facades\Auth;
-
-
-
-
+use App\Models\Payment;
+use App\Services\PaymobService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\RateLimiter;
+use Throwable;
 
 class PaymentController extends Controller
 {
-    protected $paymobService;
-    protected $walletService;
+    protected PaymobService $paymobService;
 
-    public function __construct(PaymobService $paymobService, TechnicianWalletService $walletService)
+    public function __construct(PaymobService $paymobService)
     {
         $this->paymobService = $paymobService;
-        $this->walletService = $walletService;
     }
 
-    public function createPaymobPayment(Request $request, PaymobService $paymobService)
+    /**
+     * Create a payment for an existing order.
+     *
+     * The payment amount is calculated from the order items.
+     * The client is never trusted to provide the payment amount.
+     */
+    public function createPaymobPayment(Request $request)
     {
-        // Step 3: Log incoming request data
-        Log::info('Incoming Payment Request:', ['request' => json_encode($request->all(), JSON_PRETTY_PRINT)]);
+        $user = $request->user();
 
-        // Step 0: Apply Rate Limiting 
-        $this->applyRateLimit($request);
-
-        // Step 1: Validate CSRF Token
-        if (!$request->expectsJson()) {
-            $this->validateCsrfToken($request);
-        }
-
-        // Log the incoming request payload
-        Log::info('Incoming Payment Request:', $request->all());
-
-        //Step 2: Validate Request Data
-        $validator = Validator::make($request->all(), [
-            'payment_method' => 'required|string|in:vodafone cash,card',
-            'amount' => 'required|numeric|min:1',
-            'wallet_number' => 'required_if:payment_method,vodafone cash|string|max:20',
-            'card_details' => 'nullable|array|required_if:payment_method,card',
-            'card_details.card_number' => 'required_if:payment_method,card|string|max:19',
-            'card_details.card_holder_name' => 'required_if:payment_method,card|string|max:255',
-            'card_details.card_expiry_month' => 'required_if:payment_method,card|string|max:2',
-            'card_details.card_expiry_year' => 'required_if:payment_method,card|string|max:4',
-            'card_details.card_cvn' => 'required_if:payment_method,card|string|max:4',
-        ]);
-
-        if ($validator->fails()) {
-            Log::error('Validation failed', ['errors' => $validator->errors()->toArray()]);
-            return response()->json([
-                'error' => 'Invalid input data',
-                'details' => $validator->errors(),
-            ], 400);
-        }
-
-        try {
-            try {
-                try {
-                    $user = Auth::user() ?? User::firstOrCreate(
-                        ['email' => 'test@example.com'],
-                        [
-                            'first_name' => 'Test',
-                            'last_name' => 'User',
-                            'password' => bcrypt('password'),
-                            'phone' => '01000000000'
-                        ]
-                    );
-
-                    if (!$user) {
-                        throw new \Exception('Could not retrieve or create user');
-                    }
-                } catch (\Exception $e) {
-                    Log::error('User processing failed', ['error' => $e->getMessage()]);
-                    return response()->json([
-                        'error' => 'User processing failed',
-                        'details' => $e->getMessage()
-                    ], 500);
-                }
-
-                $order = Order::create([
-                    'user_id' => $user->id,
-                    'status' => 'pending',
-                    'total_amount' => $request->amount,
-                ]);
-
-                // إذا كنت تحتاج items، أنشئها هنا
-                OrderItem::create([
-                    'order_id' => $order->id,
-                    'name' => 'Service Payment',
-                    'price' => $request->amount,
-                    'quantity' => 1,
-                ]);
-            } catch (\Exception $e) {
-                Log::error('Order creation failed', ['error' => $e->getMessage()]);
-                return response()->json([
-                    'error' => 'Order processing failed',
-                    'details' => $e->getMessage()
-                ], 500);
-            }
-
-
-
-
-            // Check if order is already paid
-            if ($order->payment_status === 'paid') {
-                return response()->json([
-                    'error' => 'Order already paid',
-                ], 400);
-            }
-
-
-
-            if ($request->payment_method === 'vodafone cash') {
-                $paymentResponse = $this->processVodafoneCashPayment($request, $paymobService, $order);
-            } else {
-                $paymentResponse = $this->processCardPayment($request, $paymobService, $order);
-            }
-
-
-
-            // Handle response properly
-            if ($paymentResponse instanceof JsonResponse) {
-                // If it's already a JsonResponse (error case), return it directly
-                return $paymentResponse;
-            }
-
-
-
-            return response()->json($paymentResponse);
-        } catch (RequestException $e) {
-            // Handle other HTTP request errors (e.g., invalid response, server errors)
-            $responseBody = $e->hasResponse() ? json_decode($e->getResponse()->getBody(), true) : null;
-            $errorMessage = $responseBody['message'] ?? $e->getMessage();
-
-            $this->logError('Paymob API request failed.', [
-                'error_message' => $errorMessage,
-                'response_body' => $responseBody,
-            ]);
-
-            return response()->json([
-                'error' => 'Paymob API request failed.',
-                'details' => $errorMessage,
-            ], 500);
-        } catch (\Exception $e) {
-            // Handle all other unexpected exceptions
-            $this->logError('An unexpected error occurred during the payment process.', [
-                'error_message' => $e->getMessage(),
-            ]);
-
-            return response()->json([
-                'error' => 'An unexpected error occurred during the payment process.',
-                'details' => $e->getMessage(),
-            ], 500);
-        }
-    }
-
-
-
-    private function processVodafoneCashPayment(Request $request, PaymobService $paymobService, Order $order)
-    {
-        // Step 3: Authenticate with
-        Log::info('Authenticating with Paymob...');
-        $authToken = $paymobService->authenticate();
-        if (!$authToken) {
+        if (!$user) {
             return response()->json([
                 'success' => false,
-                'message' => 'Failed to authenticate with Paymob API.',
-                'error_code' => 'PAYMOB_AUTH_FAILED'
+                'message' => 'Authentication is required.',
             ], 401);
         }
 
+        $rateLimitKey = 'payment:' . $user->id;
 
-        // Step 4: Create Payment Order
-        $orderPayload = [
-            'auth_token' => $authToken,
-            'amount_cents' => (int) ($request->amount * 100),
-            'currency' => 'EGP',
-            'items' => $this->getOrderItems($order),
-        ];
-
-        $orderId = $paymobService->createOrder($authToken,  $orderPayload);
-        if (!$orderId) {
-            Log::error('Failed to create payment order.');
-            return response()->json(['error' => 'Failed to create payment order.'], 500);
-        }
-
-
-        // Generate payment key
-        $integrationId = config('services.paymob.vodafone_cash_integration_id');
-        $billingData = $this->getBillingData($order->user ?? User::find($order->user_id));
-        Log::info('Generating Payment Key for Order ID: ' . $orderId);
-        $paymentKey = $paymobService->generatePaymentKey(
-            $authToken,
-            $orderId,
-            $billingData,
-            $integrationId,
-            (int) ($request->amount * 100)
-        );
-
-        if (!$paymentKey) {
-            Log::error('Payment Key Generation Failed');
+        if (RateLimiter::tooManyAttempts($rateLimitKey, 10)) {
             return response()->json([
-                'error' => 'Failed to generate payment key.',
-            ], 500);
+                'success' => false,
+                'message' => 'Too many payment attempts. Please try again later.',
+            ], 429);
         }
 
-        // Process wallet payment
-        $paymentResponse = $paymobService->processWalletPayment($paymentKey, $request->wallet_number);
-        // Check if we got a redirect URL
-        if (isset($paymentResponse['success']) && $paymentResponse['success']) {
-            if (isset($paymentResponse['data']['redirect_url'])) {
-                $this->paymobService->storePayment([
-                    'user_id' => $order->user_id,
+        RateLimiter::hit($rateLimitKey, 60);
+
+        $validated = $request->validate([
+            'order_id' => 'required|integer|min:1',
+            'payment_method' => 'required|string|in:card,vodafone cash,vodafone_cash',
+            'wallet_number' => 'required_if:payment_method,vodafone cash,vodafone_cash|nullable|string|max:20',
+        ]);
+
+        $paymentMethod = in_array(
+            $validated['payment_method'],
+            ['vodafone cash', 'vodafone_cash'],
+            true
+        ) ? 'vodafone_cash' : 'card';
+
+        try {
+            /*
+             * Lock the order while checking its payment state.
+             * This reduces the chance of creating simultaneous payments
+             * for the same order.
+             */
+            $result = DB::transaction(function () use (
+                $user,
+                $validated,
+                $paymentMethod
+            ) {
+                $order = Order::where('id', $validated['order_id'])
+                    ->where('user_id', $user->id)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (!$order) {
+                    return ['error' => 'not_found'];
+                }
+
+                $items = OrderItem::where('order_id', $order->id)
+                    ->lockForUpdate()
+                    ->get();
+
+                if ($items->isEmpty()) {
+                    return ['error' => 'empty_order'];
+                }
+
+                /*
+                 * Calculate in cents to avoid floating-point rounding
+                 * differences between the local amount and Paymob items.
+                 */
+                $amountCents = 0;
+
+                foreach ($items as $item) {
+                    if (
+                        !is_numeric($item->price) ||
+                        !is_numeric($item->quantity) ||
+                        (float) $item->price < 0 ||
+                        (float) $item->quantity <= 0 ||
+                        floor((float) $item->quantity) != (float) $item->quantity
+                    ) {
+                        return ['error' => 'invalid_items'];
+                    }
+
+                    $unitPriceCents = (int) round(
+                        (float) $item->price * 100
+                    );
+
+                    $quantity = (int) $item->quantity;
+
+                    $amountCents += $unitPriceCents * $quantity;
+                }
+
+                if ($amountCents <= 0) {
+                    return ['error' => 'invalid_amount'];
+                }
+
+                $existingPaidPayment = Payment::where('order_id', $order->id)
+                    ->where('payment_status', 'paid')
+                    ->exists();
+
+                if ($existingPaidPayment) {
+                    return ['error' => 'already_paid'];
+                }
+
+                $existingPendingPayment = Payment::where('order_id', $order->id)
+                    ->where('payment_status', 'pending')
+                    ->exists();
+
+                if ($existingPendingPayment) {
+                    return ['error' => 'pending_payment'];
+                }
+
+                $totalAmount = $amountCents / 100;
+
+                $payment = Payment::create([
+                    'user_id' => $user->id,
                     'order_id' => $order->id,
-                    'payment_method' => 'vodafone_cash',
-                    'amount' => $request->amount,
-                    'transaction_id' => $paymentResponse['data']['id'] ?? null,
-                    'status' => 'completed',
-                    'paymob_order_id' => $orderId,
-                    'paymob_transaction_id' => $paymentResponse['data']['txn_response_code'] ?? null,
+                    'payment_method' => $paymentMethod,
+                    'amount' => $totalAmount,
                     'currency' => 'EGP',
-                    'wallet_number' => $request->wallet_number,
-                    'payment_response' => $paymentResponse,
+                    'payment_status' => 'pending',
+                    'wallet_number' => $paymentMethod === 'vodafone_cash'
+                        ? $validated['wallet_number']
+                        : null,
                 ]);
+
+                return [
+                    'payment' => $payment,
+                    'items' => $items,
+                    'amount_cents' => $amountCents,
+                ];
+            });
+
+            if (isset($result['error'])) {
+                $errors = [
+                    'not_found' => [
+                        'status' => 404,
+                        'message' => 'Order not found.',
+                    ],
+                    'empty_order' => [
+                        'status' => 422,
+                        'message' => 'This order has no payable items.',
+                    ],
+                    'invalid_items' => [
+                        'status' => 422,
+                        'message' => 'Invalid order item data.',
+                    ],
+                    'invalid_amount' => [
+                        'status' => 422,
+                        'message' => 'The order amount must be greater than zero.',
+                    ],
+                    'already_paid' => [
+                        'status' => 409,
+                        'message' => 'This order has already been paid.',
+                    ],
+                    'pending_payment' => [
+                        'status' => 409,
+                        'message' => 'A payment attempt is already pending for this order.',
+                    ],
+                ];
+
+                $error = $errors[$result['error']];
+
+                return response()->json([
+                    'success' => false,
+                    'message' => $error['message'],
+                ], $error['status']);
+            }
+
+            /** @var Payment $payment */
+            $payment = $result['payment'];
+
+            $items = $result['items'];
+            $amountCents = $result['amount_cents'];
+
+            $authToken = $this->paymobService->authenticate();
+
+            if (!$authToken) {
+                $payment->update([
+                    'payment_status' => 'failed',
+                ]);
+
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Payment provider authentication failed.',
+                ], 502);
+            }
+
+            $paymobOrderPayload = [
+                'auth_token' => $authToken,
+                'delivery_needed' => false,
+                'amount_cents' => $amountCents,
+                'currency' => 'EGP',
+                'items' => $this->getOrderItems($items),
+            ];
+
+            $paymobOrderId = $this->paymobService->createOrder(
+                $authToken,
+                $paymobOrderPayload
+            );
+
+            if (!$paymobOrderId) {
+                $payment->update([
+                    'payment_status' => 'failed',
+                ]);
+
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Failed to create payment order.',
+                ], 502);
+            }
+
+            $payment->update([
+                'paymob_order_id' => $paymobOrderId,
+            ]);
+
+            $billingData = $this->paymobService->getBillingData($user);
+
+            /*
+             * Card payments use Paymob hosted checkout.
+             * Card numbers and CVV must never be sent to this application.
+             */
+            if ($paymentMethod === 'card') {
+                $paymentLink = $this->paymobService->generateCardPaymentLink(
+                    $authToken,
+                    $paymobOrderId,
+                    $billingData,
+                    $amountCents
+                );
+
+                if (
+                    !$paymentLink ||
+                    empty($paymentLink['payment_url'])
+                ) {
+                    $payment->update([
+                        'payment_status' => 'failed',
+                    ]);
+
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Failed to generate hosted payment link.',
+                    ], 502);
+                }
+
                 return response()->json([
                     'success' => true,
                     'requires_redirect' => true,
-                    'redirect_url' => $paymentResponse['data']['redirect_url'],
-                    'message' => 'Please complete payment on Vodafone Cash'
+                    'redirect_url' => $paymentLink['payment_url'],
+                    'paymob_order_id' => $paymobOrderId,
+                    'payment_status' => 'pending',
+                    'message' => 'Complete your payment using the hosted checkout page.',
                 ]);
-            } else {
+            }
+
+            $integrationId = config(
+                'services.paymob.vodafone_cash_integration_id'
+            );
+
+            if (empty($integrationId)) {
+                $payment->update([
+                    'payment_status' => 'failed',
+                ]);
+
                 return response()->json([
                     'success' => false,
-                    'message' => 'Vodafone Cash payment succeeded but no redirect URL received.',
+                    'message' => 'Vodafone Cash integration is not configured.',
                 ], 500);
             }
-        } else {
-            return response()->json([
-                'success' => false,
-                'message' => 'Vodafone Cash payment failed from Paymob',
-                'error' => $paymentResponse['message'] ?? 'Unknown error'
-            ], 400);
-        }
-    }
 
+            $paymentKey = $this->paymobService->generatePaymentKey(
+                $authToken,
+                $paymobOrderId,
+                $billingData,
+                (string) $integrationId,
+                $amountCents
+            );
 
-    private function processCardPayment(Request $request, PaymobService $paymobService, Order $order)
-    {
-        // التحقق من بيانات البطاقة
-        $requiredCardFields = [
-            'card_number',
-            'card_holder_name',
-            'card_expiry_month',
-            'card_expiry_year',
-            'card_cvn'
-        ];
+            if (!$paymentKey) {
+                $payment->update([
+                    'payment_status' => 'failed',
+                ]);
 
-        foreach ($requiredCardFields as $field) {
-            if (empty($request->card_details[$field])) {
                 return response()->json([
-                    'error' => 'Invalid card details',
-                    'message' => "The field {$field} is required"
-                ], 400);
+                    'success' => false,
+                    'message' => 'Failed to generate wallet payment key.',
+                ], 502);
             }
-        }
-        $cardNumber = preg_replace('/\s+/', '', $request->card_details['card_number']);
-        if (!ctype_digit($cardNumber) || strlen($cardNumber) < 13 || strlen($cardNumber) > 19) {
-            return response()->json([
-                'success' => false,
-                'message' => '❌ Invalid card number format'
-            ], 400);
-        }
-        if (!$this->isValidLuhn($cardNumber)) {
-            return response()->json([
-                'success' => false,
-                'message' => '❌ Card number failed checksum (Luhn)'
-            ], 400);
-        }
 
-        // التحقق من تاريخ الانتهاء
-        $month = intval($request->card_details['card_expiry_month']);
-        $year = intval('20' . $request->card_details['card_expiry_year']);
-        $currentYear = intval(date('Y'));
-        $currentMonth = intval(date('m'));
+            $walletResponse = $this->paymobService->processWalletPayment(
+                $paymentKey,
+                $validated['wallet_number']
+            );
 
-        if ($month < 1 || $month > 12 || $year < $currentYear || ($year === $currentYear && $month < $currentMonth)) {
-            return response()->json([
-                'success' => false,
-                'message' => '❌ Card has expired'
-            ], 400);
-        }
+            $redirectUrl = data_get(
+                $walletResponse,
+                'data.redirect_url'
+            );
 
-        // التحقق من CVV
-        if (!ctype_digit($request->card_details['card_cvn']) || strlen($request->card_details['card_cvn']) < 3 || strlen($request->card_details['card_cvn']) > 4) {
-            return response()->json([
-                'success' => false,
-                'message' => '❌ Invalid CVV format'
-            ], 400);
-        }
+            if (
+                empty($walletResponse['success']) ||
+                empty($redirectUrl)
+            ) {
+                $payment->update([
+                    'payment_status' => 'failed',
+                ]);
 
-        // المصادقة مع Paymob
-        $authToken = $paymobService->authenticate();
-        if (!$authToken) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Failed to authenticate with Paymob.'
-            ], 500);
-        }
-
-        // إنشاء الطلب في Paymob
-        $orderPayload = [
-            'auth_token' => $authToken,
-            'amount_cents' => (int) ($request->amount * 100),
-            'currency' => 'EGP',
-            'items' => $this->getOrderItems($order),
-        ];
-
-        $paymobOrderId = $paymobService->createOrder($authToken, $orderPayload);
-        if (!$paymobOrderId) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Failed to create order at Paymob.'
-            ], 500);
-        }
-
-        $user = $order->user ?? User::find($order->user_id);
-
-        // توليد لينك الدفع
-        $paymentLink = $paymobService->generateCardPaymentLink(
-            $authToken,
-            $paymobOrderId,
-            $this->getBillingData($user),
-            (int) ($request->amount * 100)
-        );
-
-        if (!$paymentLink || !isset($paymentLink['payment_url'])) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Failed to generate card payment link.'
-            ], 500);
-        }
-
-        // حفظ بيانات الدفع
-        $this->paymobService->storePayment([
-            'user_id' => $order->user_id,
-            'order_id' => $order->id,
-            'payment_method' => 'card',
-            'amount' => $request->amount,
-            'currency' => 'EGP',
-            'status' => 'Pending',
-            'paymob_order_id' => $paymobOrderId,
-            'card_details' => [
-                'last_four' => substr($request->card_details['card_number'], -4),
-                'holder_name' => $request->card_details['card_holder_name']
-            ],
-            'response' => ['payment_url' => $paymentLink['payment_url']]
-        ]);
-
-
-        return response()->json([
-            'success' => true,
-            'requires_redirect' => true,
-            'redirect_url' => $paymentLink['payment_url'],
-            'paymob_order_id' => $paymobOrderId,
-            'message' => 'Please complete the payment using the provided link.'
-        ]);
-    }
-
-    // دالة التحقق من الكارت بخوارزمية Luhn
-    private function isValidLuhn(string $number): bool
-    {
-        $sum = 0;
-        $alt = false;
-        for ($i = strlen($number) - 1; $i >= 0; $i--) {
-            $n = intval($number[$i]);
-            if ($alt) {
-                $n *= 2;
-                if ($n > 9) $n -= 9;
+                return response()->json([
+                    'success' => false,
+                    'message' => $walletResponse['message']
+                        ?? 'Wallet payment could not be initiated.',
+                ], 502);
             }
-            $sum += $n;
-            $alt = !$alt;
-        }
-        return $sum % 10 == 0;
-    }
 
+            /*
+             * Do not mark the payment as paid here.
+             * Only the verified Paymob callback can confirm payment.
+             */
+            return response()->json([
+                'success' => true,
+                'requires_redirect' => true,
+                'redirect_url' => $redirectUrl,
+                'paymob_order_id' => $paymobOrderId,
+                'payment_status' => 'pending',
+                'message' => 'Complete your Vodafone Cash payment using the provided link.',
+            ]);
+        } catch (Throwable $e) {
+            Log::error('Payment creation failed.', [
+                'user_id' => $user->id,
+                'exception' => get_class($e),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'An unexpected error occurred while creating the payment.',
+            ], 500);
+        }
+    }
 
     /**
-     * Get order items for payment payload
+     * Build Paymob items from existing OrderItems.
      */
-    private function getOrderItems(Order $order): array
+    private function getOrderItems($items): array
     {
-        // القيمة الافتراضية إذا لم يكن هناك items
-        return [
-            [
-                'name' => 'Service Payment',
-                'amount_cents' => (int) ($order->total_amount * 100),
-                'quantity' => 1,
-            ]
-        ];
+        return $items->map(function ($item) {
+            return [
+                'name' => $item->name
+                    ?: ($item->service_id ? 'Service' : 'Product'),
+                'amount_cents' => (int) round(
+                    (float) $item->price * 100
+                ),
+                'quantity' => (int) $item->quantity,
+            ];
+        })->values()->all();
     }
-
 
     /**
-     * Get billing data from user
+     * Check payment status.
+     * A user can only access their own payment.
      */
-    public function getBillingData(User $user): array
-    {
-        return [
-            'first_name' => $user->first_name ?? 'Test',
-            'last_name' => $user->last_name ?? 'User',
-            'email' => $user->email ?? 'test@example.com',
-            'phone_number' => $user->phone ?? '01000000000',
-            'street' => $user->address ?? 'Default Street',
-            'building' => '1',
-            'floor' => '1',
-            'apartment' => '1',
-            'city' => $user->city ?? 'Cairo',
-            'country' => 'EGY',
-            'postal_code' => $user->postal_code ?? '00000',
-        ];
-    }
-
     public function checkPaymentStatus(Request $request)
     {
-        $orderId = $request->query('order_id');
+        $user = $request->user();
 
-        if (!$orderId) {
+        if (!$user) {
             return response()->json([
                 'success' => false,
-                'message' => 'Missing order_id'
-            ], 400);
+                'message' => 'Authentication is required.',
+            ], 401);
         }
 
-        $payment = Payment::where('paymob_order_id', $orderId)->first();
+        $validated = $request->validate([
+            'order_id' => 'required|string|max:100',
+        ]);
+
+        $payment = Payment::where(
+            'paymob_order_id',
+            $validated['order_id']
+        )
+            ->where('user_id', $user->id)
+            ->first();
 
         if (!$payment) {
             return response()->json([
                 'success' => false,
-                'message' => 'Payment not found'
+                'message' => 'Payment not found.',
             ], 404);
         }
 
@@ -462,155 +415,172 @@ class PaymentController extends Controller
             'success' => true,
             'payment_status' => $payment->payment_status,
             'transaction_id' => $payment->transaction_id,
-            'message' => $payment->payment_status === 'completed'
-                ? '✅ Payment completed successfully'
-                : ($payment->payment_status === 'failed'
-                    ? '❌ Payment failed'
-                    : '⌛ Payment still pending'),
+            'message' => match ($payment->payment_status) {
+                'paid' => 'Payment completed successfully.',
+                'failed' => 'Payment failed.',
+                default => 'Payment is still pending.',
+            },
         ]);
     }
 
     /**
-     * Handle Paymob callback notifications.
+     * Handle Paymob Transaction Processed callbacks.
      *
-     * @param Request $request
-     * @param PaymobService $paymobService
-     * @return \Illuminate\Http\JsonResponse
+     * This endpoint must remain public.
+     * The HMAC signature is mandatory.
      */
     public function handlePaymobCallback(Request $request)
     {
         $data = $request->all();
 
+        $data['hmac'] = $request->query('hmac')
+            ?? $request->input('hmac')
+            ?? ($data['hmac'] ?? null);
+
         if (!$this->paymobService->verifyCallbackSignature($data)) {
-            Log::error('❌ Invalid Paymob Callback Signature', $data);
+            Log::warning('Paymob callback signature verification failed.');
+
             return response()->json([
                 'success' => false,
-                'message' => 'Invalid callback signature'
+                'message' => 'Invalid callback signature.',
             ], 400);
         }
 
-        $transaction = $data['obj'];
-        $orderId = $transaction['order']['id'] ?? null;
-        $success = $transaction['success'] ?? false;
-        $txnId = $transaction['id'] ?? null;
-        $txnResponseCode = $transaction['txn_response_code'] ?? null;
-        $responseMessage = $transaction['data']['message'] ?? 'No message from gateway';
-        $paymentMethod = $transaction['source_data']['sub_type'] ?? 'unknown';
+        $transaction = $data['obj'] ?? null;
 
-
-        // ✅ مضاف: تحقق من وجود رقم الطلب
-        if (!$orderId) {
-            Log::error('Missing order ID in callback', $data);
-            return response()->json(['error' => 'Missing order ID in callback'], 400);
-        }
-        // تحديث الدفع المرتبط بهذا الطلب
-        $payment = Payment::where('paymob_order_id', $orderId)->first();
-
-        if (!$payment) {
-            Log::warning('⚠️ Payment not found. Creating new record for Paymob Order ID: ' . $orderId);
-
-            // إنشاء جديد في حالة عدم وجوده
-            $order = Order::find($orderId);
-            $user = $order?->user ?? User::first(); // fallback لو مش مرتبط بمستخدم واضح
-
-
-            $payment = Payment::create([
-                'user_id' => $user->id,
-                'order_id' => $order->id,
-                'payment_method' => 'card',
-                'amount' => $order->total_amount,
-                'currency' => 'EGP',
-                'payment_status' => $success ? 'completed' : 'failed',
-                'transaction_id' => $txnId,
-                'paymob_order_id' => $orderId,
-                'paymob_transaction_id' => $txnResponseCode,
-                'card_details' => json_encode([
-                    'last_four' => '****',
-                ]),
-                'payment_response' => ['callback_data' => $data],
-            ]);
-        } else {
-            // تحديث الدفع الموجود
-            $payment->update([
-                'payment_status' => $success ? 'completed' : 'failed',
-                'transaction_id' => $txnId,
-                'paymob_transaction_id' => $txnResponseCode,
-                'payment_response' => array_merge($payment->payment_response ?? [], ['callback_data' => $data])
-            ]);
-        }
-
-
-        // تحديث حالة الأوردر
-        if ($payment->order) {
-            $payment->order->update([
-                'payment_status' => $success ? 'completed' : 'failed'
-            ]);
-        }
-
-        // ✅: استجابة واضحة توضح حالة الدفع
-        return response()->json([
-            'success' => $success,
-            'message' => $success ? '✅ Payment completed successfully.' : '❌ Payment failed: ' . $responseMessage,
-            'transaction_id' => $txnId,
-            'reason' => $success ? null : $responseMessage,
-            'paymob_order_id' => $orderId,
-            'payment_method' => $paymentMethod,
-
-        ]);
-    }
-
-
-    /**
-     * @param Request $request
-     * @throws TooManyRequestsHttpException If the rate limit is exceeded.
-     */
-    private function applyRateLimit(Request $request)
-    {
-        $key = "fawry_payment:{$request->ip()}"; // Use the client's IP address as the key
-        $maxAttempts = 10; // Maximum number of attempts allowed
-        $decayMinutes = 1; // Time window for rate limiting (in minutes)
-
-        if (RateLimiter::tooManyAttempts($key, $maxAttempts)) {
-            $retryAfter = RateLimiter::availableIn($key);
-            throw new TooManyRequestsHttpException(null, "Too many requests. Retry after {$retryAfter} seconds.", null, $retryAfter);
-        }
-
-        // Record the attempt
-        RateLimiter::hit($key, $decayMinutes * 60); // Decay the attempts after the specified time
-    }
-
-    /**
-     * Validate CSRF token for web requests.
-     *
-     * @param Request $request
-     * @return void
-     */
-    private function validateCsrfToken(Request $request)
-    {
-        $csrfToken = $request->header('X-CSRF-TOKEN');
-        if (empty($csrfToken)) {
+        if (!is_array($transaction)) {
             return response()->json([
-                'error' => 'Missing CSRF token',
-                'csrf_token' => csrf_token(),
-            ], 403);
+                'success' => false,
+                'message' => 'Invalid callback payload.',
+            ], 400);
         }
 
-        if (!hash_equals(session()->token(), $csrfToken)) {
+        $paymobOrderId = data_get($transaction, 'order.id');
+        $transactionId = $transaction['id'] ?? null;
+        $amountCents = $transaction['amount_cents'] ?? null;
+        $currency = $transaction['currency'] ?? null;
+
+        if (
+            empty($paymobOrderId) ||
+            empty($transactionId) ||
+            !is_numeric($amountCents)
+        ) {
             return response()->json([
-                'error' => 'Invalid CSRF token',
-                'csrf_token' => csrf_token(),
-            ], 403);
+                'success' => false,
+                'message' => 'Missing transaction information.',
+            ], 400);
         }
-    }
 
-    /**
-     * Log errors consistently.
-     *
-     * @param string $message The error message.
-     * @param array $context Additional context for the log entry.
-     */
-    private function logError(string $message, array $context = [])
-    {
-        Log::error('Fawry Payment Error', array_merge(['error_message' => $message], $context));
+        try {
+            $result = DB::transaction(function () use (
+                $paymobOrderId,
+                $transactionId,
+                $amountCents,
+                $currency,
+                $transaction
+            ) {
+                $payment = Payment::where(
+                    'paymob_order_id',
+                    $paymobOrderId
+                )
+                    ->lockForUpdate()
+                    ->first();
+
+                if (!$payment) {
+                    return 'not_found';
+                }
+
+                /*
+                 * A successful payment is final.
+                 * Repeated callbacks must not alter it.
+                 */
+                if ($payment->payment_status === 'paid') {
+                    return 'already_paid';
+                }
+
+                $expectedAmountCents = (int) round(
+                    (float) $payment->amount * 100
+                );
+
+                if (
+                    (int) $amountCents !== $expectedAmountCents ||
+                    strtoupper((string) $currency) !==
+                    strtoupper((string) $payment->currency)
+                ) {
+                    Log::warning(
+                        'Paymob callback amount or currency mismatch.',
+                        ['payment_id' => $payment->id]
+                    );
+
+                    return 'mismatch';
+                }
+
+                /*
+                 * Pending means Paymob has not sent a final result yet.
+                 */
+                if (($transaction['pending'] ?? false) === true) {
+                    return 'pending';
+                }
+
+                $isSuccessful =
+                    ($transaction['success'] ?? false) === true &&
+                    ($transaction['error_occured'] ?? true) === false;
+
+                $safeResponse = [
+                    'success' => $transaction['success'] ?? false,
+                    'pending' => $transaction['pending'] ?? false,
+                    'currency' => $currency,
+                    'transaction_id' => (string) $transactionId,
+                ];
+
+                $payment->update([
+                    'transaction_id' => (string) $transactionId,
+                    'paymob_transaction_id' => (string) $transactionId,
+                    'payment_status' => $isSuccessful ? 'paid' : 'failed',
+                    'payment_response' => $safeResponse,
+                ]);
+
+                return $isSuccessful ? 'paid' : 'failed';
+            });
+
+            if ($result === 'not_found') {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Payment record not found.',
+                ], 404);
+            }
+
+            if ($result === 'mismatch') {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Payment amount or currency mismatch.',
+                ], 400);
+            }
+
+            if ($result === 'pending') {
+                return response()->json([
+                    'success' => true,
+                    'payment_status' => 'pending',
+                ]);
+            }
+
+            return response()->json([
+                'success' => true,
+                'payment_status' => $result === 'already_paid'
+                    ? 'paid'
+                    : $result,
+                'transaction_id' => (string) $transactionId,
+            ]);
+        } catch (Throwable $e) {
+            Log::error('Paymob callback processing failed.', [
+                'paymob_order_id' => $paymobOrderId,
+                'exception' => get_class($e),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Callback processing failed.',
+            ], 500);
+        }
     }
 }
